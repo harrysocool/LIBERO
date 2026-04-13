@@ -12,6 +12,8 @@ clip/
 gpt/
 bert/
 logs/
+.venv/
+runs/
 
 *.mp4
 libero.egg-info/
