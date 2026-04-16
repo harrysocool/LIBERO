@@ -6,6 +6,7 @@ import sys
 import time
 import textwrap
 from dataclasses import dataclass
+import contextlib
 
 import cv2
 import numpy as np
@@ -28,7 +29,13 @@ class OpenVLACfg:
 class OpenVLAAgent:
     def __init__(self, cfg: OpenVLACfg):
         self.cfg = cfg
-        self.local_files_only = not str(cfg.model_name).startswith(("openvla/", "http://", "https://"))
+        # Treat absolute/relative filesystem paths as local
+        model_name_str = str(cfg.model_name)
+        self.local_files_only = (
+            os.path.isabs(model_name_str)
+            or model_name_str.startswith(("./", "../"))
+            or os.path.isdir(model_name_str)
+        ) and not model_name_str.startswith(("http://", "https://"))
 
         if not torch.cuda.is_available():
             raise RuntimeError("OpenVLA requires a torch GPU/ROCm device, but none is available.")
@@ -46,47 +53,138 @@ class OpenVLAAgent:
             trust_remote_code=True,
             local_files_only=self.local_files_only,
         )
+        # Inference-friendly defaults
+        self.model.eval()
+        with contextlib.suppress(Exception):
+            # ensure generation caches KV states
+            self.model.generation_config.use_cache = True
+
+        # Optional compile for potential speedups (enable with OPENVLA_COMPILE=1)
+        if os.environ.get("OPENVLA_COMPILE", "0") in {"1", "true", "True"}:
+            try:
+                compile_mode = os.environ.get("OPENVLA_COMPILE_MODE", "max-autotune")
+                self.model = torch.compile(self.model, mode=compile_mode)
+            except Exception as e:
+                print(f"[warn] torch.compile failed, continuing without compile: {e}")
+
+        # Cache text tokens once per rollout
+        self._init_cached_text()
 
     def _format_prompt(self) -> str:
         return self.cfg.prompt_template.format(instruction=self.cfg.instruction)
 
-    def _prepare_inputs(self, image: Image.Image):
+    def _init_cached_text(self):
+        """Tokenize and cache the prompt text once to avoid per-step re-tokenization."""
         prompt = self._format_prompt()
-        inputs = self.processor(prompt, image)
+        # Prefer using the underlying text tokenizer if available; otherwise, fall back later
+        tok = getattr(self.processor, "tokenizer", None) or getattr(self.processor, "text_tokenizer", None)
+        if tok is None:
+            # No separate tokenizer exposed; mark as unavailable and let per-step path handle full processing
+            self.cached_input_ids = None
+            self.cached_attention_mask = None
+            self.cached_prompt = prompt
+            return
+
+        text_inputs = tok(prompt, return_tensors="pt")
+
+        input_ids = text_inputs["input_ids"]
+        # Append special token 29871 if not present
+        if not torch.all(input_ids[:, -1] == 29871):
+            input_ids = torch.cat(
+                (input_ids, torch.tensor([[29871]], device=input_ids.device, dtype=torch.long)),
+                dim=1,
+            )
+
+        model_device = next(self.model.parameters()).device
+        self.cached_input_ids = input_ids.to(device=model_device, dtype=torch.long)
+        attn = text_inputs.get("attention_mask")
+        if attn is None:
+            attn = torch.ones_like(self.cached_input_ids)
+        else:
+            if attn.shape[1] != self.cached_input_ids.shape[1]:
+                pad = torch.ones((attn.shape[0], 1), dtype=attn.dtype, device=attn.device)
+                attn = torch.cat((attn, pad), dim=1)
+        self.cached_attention_mask = attn.to(device=model_device)
+        self.cached_prompt = prompt
+
+    def _prepare_inputs(self, image: Image.Image):
+        # If we couldn't cache text (no tokenizer exposed), fall back to combined processor per step
+        if getattr(self, "cached_input_ids", None) is None:
+            prompt = self._format_prompt()
+            inputs = self.processor(prompt, image)
+
+            vision_mod = self.model.vision_backbone
+            vision_param = next(vision_mod.parameters())
+            img_dtype = vision_param.dtype
+            img_device = vision_param.device
+
+            for key, value in list(inputs.items()):
+                if isinstance(value, torch.Tensor):
+                    if key == "pixel_values":
+                        inputs[key] = value.to(device=img_device, dtype=img_dtype)
+                    else:
+                        inputs[key] = value.to(device=img_device)
+            return prompt, inputs
+
+        # Image-only processing; reuse cached text tensors
+        pixel_inputs = None
+        try:
+            if hasattr(self.processor, "image_processor") and self.processor.image_processor is not None:
+                pixel_inputs = self.processor.image_processor(images=image, return_tensors="pt")
+            elif hasattr(self.processor, "feature_extractor") and self.processor.feature_extractor is not None:
+                pixel_inputs = self.processor.feature_extractor(images=image, return_tensors="pt")
+        except Exception:
+            pixel_inputs = None
+
+        if pixel_inputs is None:
+            # Fallback to combined call (will re-tokenize text, but we will replace with cached ids/mask)
+            combined = self.processor(self.cached_prompt, image)
+            vision_mod = self.model.vision_backbone
+            vision_param = next(vision_mod.parameters())
+            img_dtype = vision_param.dtype
+            img_device = vision_param.device
+            pixel_values = combined["pixel_values"].to(device=img_device, dtype=img_dtype)
+            inputs = {
+                "input_ids": self.cached_input_ids,
+                "attention_mask": self.cached_attention_mask,
+                "pixel_values": pixel_values,
+            }
+            return self.cached_prompt, inputs
 
         vision_mod = self.model.vision_backbone
         vision_param = next(vision_mod.parameters())
         img_dtype = vision_param.dtype
         img_device = vision_param.device
 
-        for key, value in list(inputs.items()):
-            if isinstance(value, torch.Tensor):
-                if key == "pixel_values":
-                    inputs[key] = value.to(device=img_device, dtype=img_dtype)
-                else:
-                    inputs[key] = value.to(device=img_device)
-        return prompt, inputs
+        pixel_values = pixel_inputs["pixel_values"].to(device=img_device, dtype=img_dtype, non_blocking=True)
+        inputs = {
+            "input_ids": self.cached_input_ids,
+            "attention_mask": self.cached_attention_mask,
+            "pixel_values": pixel_values,
+        }
+        return self.cached_prompt, inputs
 
     def act_with_info(self, image: Image.Image):
+        t_p0 = time.perf_counter()
         prompt, inputs = self._prepare_inputs(image)
+        prepare_ms = (time.perf_counter() - t_p0) * 1000.0
         action_dim = self.model.get_action_dim(self.cfg.unnorm_key)
 
         with torch.inference_mode():
-            input_ids = inputs["input_ids"]
-            if not torch.all(input_ids[:, -1] == 29871):
-                input_ids = torch.cat(
-                    (input_ids, torch.tensor([[29871]], device=input_ids.device, dtype=torch.long)),
-                    dim=1,
+            # Autocast to bf16 on GPU/ROCm for faster kernels
+            t_g0 = time.perf_counter()
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                generated_ids = self.model.generate(
+                    inputs["input_ids"],
+                    attention_mask=inputs.get("attention_mask"),
+                    pixel_values=inputs.get("pixel_values"),
+                    max_new_tokens=action_dim,
+                    do_sample=False,
+                    use_cache=True,
                 )
+            generate_ms = (time.perf_counter() - t_g0) * 1000.0
 
-            generated_ids = self.model.generate(
-                input_ids,
-                attention_mask=inputs.get("attention_mask"),
-                pixel_values=inputs.get("pixel_values"),
-                max_new_tokens=action_dim,
-                do_sample=False,
-            )
-
+        t_post0 = time.perf_counter()
         predicted_action_token_ids = generated_ids[0, -action_dim:].detach().cpu().numpy()
         discretized_actions = self.model.vocab_size - predicted_action_token_ids
         discretized_actions = np.clip(
@@ -105,6 +203,7 @@ class OpenVLAAgent:
             0.5 * (normalized_actions + 1) * (action_high - action_low) + action_low,
             normalized_actions,
         ).astype(np.float32)
+        post_ms = (time.perf_counter() - t_post0) * 1000.0
 
         info = {
             "prompt": prompt,
@@ -112,8 +211,15 @@ class OpenVLAAgent:
             "output_token_ids": predicted_action_token_ids.tolist(),
             "normalized_action": normalized_actions.tolist(),
             "unnormalized_action": action.tolist(),
+            "timings": {
+                "prepare_ms": prepare_ms,
+                "generate_ms": generate_ms,
+                "post_ms": post_ms,
+            },
         }
         return action, info
+
+    # Chunking path removed (rollback to standard VLA single-step inference)
 
 
 def apply_action_postprocess(raw_action: np.ndarray, prev_action: np.ndarray | None, args) -> np.ndarray:
@@ -183,7 +289,7 @@ def parse_args():
     ap.add_argument("--instruction", default=None)
     ap.add_argument("--prompt_template", default="In:What action should the robot take to {instruction}?\nOut:")
     ap.add_argument("--camera_key", default="agentview_image")
-    ap.add_argument("--action_mode", choices=["normalized", "unnorm"], default="normalized")
+    ap.add_argument("--action_mode", choices=["normalized", "unnorm"], default="unnorm")
     ap.add_argument("--rotate_180", action="store_true")
     ap.add_argument("--center_crop", action="store_true")
     ap.add_argument("--crop_scale", type=float, default=0.9)
@@ -211,8 +317,22 @@ def parse_args():
     ap.add_argument("--pos_scale", type=float, default=1.0)
     ap.add_argument("--rot_scale", type=float, default=1.0)
     ap.add_argument("--freeze_gripper", action="store_true")
+    # Action chunking controls
+    # rollback: remove chunking flags
     ap.add_argument("--save_dir", default=None)
-    return ap.parse_args()
+    args = ap.parse_args()
+    # Historical stable preset defaults used when flags are omitted
+    if not args.rotate_180:
+        args.rotate_180 = True
+    if not args.center_crop:
+        args.center_crop = True
+    if not args.normalize_gripper_to_env:
+        args.normalize_gripper_to_env = True
+    if not args.binarize_gripper:
+        args.binarize_gripper = True
+    if not args.invert_gripper:
+        args.invert_gripper = True
+    return args
 
 
 def save_rollout_artifacts(save_dir: str, frames: list[np.ndarray], summary: dict):
@@ -309,6 +429,16 @@ def build_hud_frame(obs_image: np.ndarray, lines: list[str]) -> np.ndarray:
     return canvas
 
 
+def safe_destroy_window(name: str):
+    """Safely destroy an OpenCV window if it exists; ignore any backend errors."""
+    try:
+        # getWindowProperty returns -1 if the window does not exist
+        if cv2.getWindowProperty(name, 0) != -1:
+            cv2.destroyWindow(name)
+    except Exception:
+        pass
+
+
 def show_visual_windows(
     env,
     obs,
@@ -324,6 +454,7 @@ def show_visual_windows(
     wait_key_ms: int,
     show_mujoco_window: bool,
     show_hud: bool,
+    timing_breakdown: dict[str, float] | None = None,
 ) -> int:
     if show_mujoco_window:
         mujoco_rgb = env.env.sim.render(camera_name=mujoco_camera_name, height=720, width=960)
@@ -331,10 +462,15 @@ def show_visual_windows(
         cv2.imshow("MuJoCo View", rgb_to_bgr_for_cv(mujoco_rgb))
 
     if show_hud:
+        tb = timing_breakdown or {}
+        prepare_ms = tb.get("prepare_ms", 0.0)
+        generate_ms = tb.get("generate_ms", 0.0)
+        post_ms = tb.get("post_ms", 0.0)
         lines = [
             f"instruction: {instruction}",
             f"step: {step_idx}",
             f"infer_ms: {infer_ms:.0f}",
+            f"prep/gen/post: {prepare_ms:.0f} / {generate_ms:.0f} / {post_ms:.0f}",
             f"reward: {reward:.3f}",
             f"success: {success}",
             f"action_xyz: {np.array2string(action[:3], precision=3, suppress_small=True)}",
@@ -353,9 +489,9 @@ def show_visual_windows(
 
 def cleanup_visual_windows(show_mujoco_window: bool, show_hud: bool):
     if show_mujoco_window:
-        cv2.destroyWindow("MuJoCo View")
+        safe_destroy_window("MuJoCo View")
     if show_hud:
-        cv2.destroyWindow("OpenVLA HUD")
+        safe_destroy_window("OpenVLA HUD")
 
 
 def launch_hud_viewer(state_dir: str, display: str | None):
@@ -427,6 +563,26 @@ def main():
     init_state = init_states[args.init_state_id % len(init_states)]
     obs = env.set_init_state(init_state)
 
+    try:
+        print(f"obs_keys={sorted(list(obs.keys()))}")
+    except Exception:
+        pass
+
+    # Robust camera fallback if requested camera key does not exist in the observation
+    if args.camera_key not in obs:
+        available = list(obs.keys())
+        fallback = None
+        if "agentview_image" in obs:
+            fallback = "agentview_image"
+        else:
+            image_keys = [k for k in available if k.endswith("_image") or "image" in k]
+            if image_keys:
+                fallback = image_keys[0]
+        if fallback is None:
+            raise KeyError(f"camera_key '{args.camera_key}' not found in obs. Available keys: {available}")
+        print(f"[warn] camera_key '{args.camera_key}' not found in obs; falling back to '{fallback}'")
+        args.camera_key = fallback
+
     for _ in range(args.warmup_steps):
         obs, _, _, _ = env.step(np.zeros(7, dtype=np.float32))
 
@@ -461,28 +617,75 @@ def main():
     print(f"rot_scale={args.rot_scale}")
     print(f"freeze_gripper={args.freeze_gripper}")
 
+    # Timing metrics aggregation
+    metrics = {
+        'preprocess_ms': [],
+        'pil_ms': [],
+        'act_prepare_ms': [],
+        'act_generate_ms': [],
+        'act_post_ms': [],
+        'infer_ms': [],
+        'action_post_ms': [],
+        'env_step_ms': [],
+        'visual_ms': [],
+        'step_total_ms': [],
+    }
+
     try:
+        # Closed-loop (single-step) control
         for step_idx in range(args.max_steps):
+            step_t0 = time.perf_counter()
+
+            t_pp0 = time.perf_counter()
             frame = preprocess_policy_image(obs[args.camera_key], args)
+            preprocess_ms = (time.perf_counter() - t_pp0) * 1000.0
+            metrics['preprocess_ms'].append(preprocess_ms)
             if args.save_dir is not None:
                 frames.append(frame.copy())
 
+            t_pil0 = time.perf_counter()
             pil_image = Image.fromarray(frame)
+            pil_ms = (time.perf_counter() - t_pil0) * 1000.0
+            metrics['pil_ms'].append(pil_ms)
+
+            # Single-step inference
             t0 = time.perf_counter()
             raw_action_unnorm, info = agent.act_with_info(pil_image)
             infer_ms = (time.perf_counter() - t0) * 1000.0
             total_infer_ms += infer_ms
+            metrics['infer_ms'].append(infer_ms)
 
+            timings = info.get('timings', {}) if 'info' in locals() else {}
+            if 'prepare_ms' in timings:
+                metrics['act_prepare_ms'].append(timings['prepare_ms'])
+            if 'generate_ms' in timings:
+                metrics['act_generate_ms'].append(timings['generate_ms'])
+            if 'post_ms' in timings:
+                metrics['act_post_ms'].append(timings['post_ms'])
+
+            # Use this step's action
             if args.action_mode == "normalized":
                 raw_action = np.asarray(info["normalized_action"], dtype=np.float32)
             else:
                 raw_action = np.asarray(raw_action_unnorm, dtype=np.float32)
 
+            t_ap0 = time.perf_counter()
             action = apply_action_postprocess(raw_action, prev_action, args)
             action = transform_gripper_for_env(action, args)
             action = np.clip(action, low, high)
+            action_post_ms = (time.perf_counter() - t_ap0) * 1000.0
+            metrics['action_post_ms'].append(action_post_ms)
+
+            t_env0 = time.perf_counter()
             obs, reward, done, env_info = env.step(action)
             success = bool(env.check_success())
+            env_step_ms = (time.perf_counter() - t_env0) * 1000.0
+            metrics['env_step_ms'].append(env_step_ms)
+            if step_idx == 0:
+                try:
+                    print("env_info_keys=", sorted(list(env_info.keys())))
+                except Exception:
+                    pass
             raw_actions.append(raw_action.tolist())
             actions.append(action.tolist())
             prev_action = action.copy()
@@ -495,7 +698,14 @@ def main():
 
             if step_idx == 0:
                 print(f"prompt={info['prompt']}")
+                try:
+                    print(f"env_info_keys={sorted(list(env_info.keys()))}")
+                except Exception:
+                    pass
 
+            t_vis0 = time.perf_counter()
+            # Flush logs so we can see progress in nohup
+            sys.stdout.flush()
             key = show_visual_windows(
                 env,
                 obs,
@@ -510,6 +720,7 @@ def main():
                 wait_key_ms=args.wait_key_ms,
                 show_mujoco_window=args.show_mujoco_window,
                 show_hud=args.show_hud and not args.split_hud_display,
+                timing_breakdown=timings,
             )
 
             if args.show_hud and args.split_hud_display:
@@ -517,6 +728,7 @@ def main():
                     f"instruction: {instruction}",
                     f"step: {step_idx}",
                     f"infer_ms: {infer_ms:.0f}",
+                    f"prep/gen/post: {timings.get('prepare_ms', 0.0):.0f} / {timings.get('generate_ms', 0.0):.0f} / {timings.get('post_ms', 0.0):.0f}",
                     f"reward: {float(reward):.3f}",
                     f"success: {success}",
                     f"action_xyz: {np.array2string(action[:3], precision=3, suppress_small=True)}",
@@ -526,13 +738,22 @@ def main():
                 ]
                 hud_bgr = build_hud_frame(obs[args.camera_key], lines)
                 write_image_atomic(os.path.join(hud_state_dir, "hud_latest.png"), hud_bgr)
+            visual_ms = (time.perf_counter() - t_vis0) * 1000.0
+            metrics['visual_ms'].append(visual_ms)
+            # Periodic heartbeat log
+            if step_idx % 5 == 0:
+                print(f"heartbeat: step={step_idx} prep/gen/post={timings.get('prepare_ms',0):.0f}/{timings.get('generate_ms',0):.0f}/{timings.get('post_ms',0):.0f} env={env_step_ms:.0f}ms")
+                sys.stdout.flush()
 
             if key in (27, ord("q")):
                 print("visualization requested exit")
                 break
 
-            if success or done:
+            if done:
                 break
+
+            step_total_ms = (time.perf_counter() - step_t0) * 1000.0
+            metrics['step_total_ms'].append(step_total_ms)
 
             if args.sleep_per_step > 0:
                 time.sleep(args.sleep_per_step)
@@ -546,6 +767,9 @@ def main():
             except subprocess.TimeoutExpired:
                 hud_viewer_proc.terminate()
         env.close()
+
+    # compute timing averages
+    timing_avg_ms = {k: (sum(v) / len(v)) for k, v in metrics.items() if v}
 
     summary = {
         "task_suite": args.task_suite,
@@ -573,6 +797,7 @@ def main():
         "steps_run": len(actions),
         "success": success,
         "avg_infer_ms": None if not actions else total_infer_ms / len(actions),
+        "timing_avg_ms": timing_avg_ms,
         "raw_actions": raw_actions,
         "actions": actions,
     }

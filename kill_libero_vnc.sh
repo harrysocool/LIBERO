@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PID_FILE="$ROOT_DIR/.run_libero_vnc.pid"
 HUD_STATE_DIR="$ROOT_DIR/.hud_state"
+VNC_PID_DIR="$ROOT_DIR/.vnc_pids"
 
 if [[ ! -f "$PID_FILE" ]]; then
     echo "No PID file found: $PID_FILE"
@@ -30,3 +31,12 @@ fi
 
 rm -f "$PID_FILE"
 touch "$HUD_STATE_DIR/STOP"
+
+# Stop TurboVNC servers (or fallback vncserver)
+if command -v /opt/TurboVNC/bin/vncserver >/dev/null 2>&1; then
+    /opt/TurboVNC/bin/vncserver -kill :1 || true
+    /opt/TurboVNC/bin/vncserver -kill :2 || true
+else
+    vncserver -kill :1 || true
+    vncserver -kill :2 || true
+fi
