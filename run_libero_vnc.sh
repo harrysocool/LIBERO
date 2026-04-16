@@ -17,6 +17,7 @@ MODEL_PATH="${MODEL_PATH:-/home/amd/project/openvla_projs/models/openvla-7b-fine
 TASK_SUITE="${TASK_SUITE:-libero_spatial}"
 TASK_ID="${TASK_ID:-0}"
 INIT_STATE_ID="${INIT_STATE_ID:-0}"
+INSTRUCTION="${INSTRUCTION:-}"
 CAMERA_KEY="${CAMERA_KEY:-agentview_image}"
 UNNORM_KEY="${UNNORM_KEY:-libero_spatial}"
 # Keep the original rollout semantics by default
@@ -140,6 +141,10 @@ CMD=(
     --wait_key_ms "$WAIT_KEY_MS"
     --sleep_per_step "$SLEEP_PER_STEP"
 )
+
+if [[ -n "$INSTRUCTION" ]]; then
+    CMD+=(--instruction "$INSTRUCTION")
+fi
 
 # Foreground mode (set FOREGROUND=1 to stream logs)
 if [[ "${FOREGROUND:-0}" == "1" ]]; then
