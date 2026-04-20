@@ -18,3 +18,5 @@ runs/
 *.mp4
 libero.egg-info/
 .vscode/
+
+*.pid
