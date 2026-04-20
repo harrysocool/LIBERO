@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 选择 python 解释器
-if [[ -x "/home/amd/miniforge3/envs/therock-rocm72/bin/python" ]]; then
-  PYTHON_BIN="/home/amd/miniforge3/envs/therock-rocm72/bin/python"
+if [[ -x "/home/amd/miniforge3/envs/therock-rocm7p13/bin/python" ]]; then
+  PYTHON_BIN="/home/amd/miniforge3/envs/therock-rocm7p13/bin/python"
 else
   PYTHON_BIN="python"
 fi
@@ -19,18 +19,20 @@ mkdir -p "$LOG_DIR"
 MODEL_PATH="${MODEL_PATH:-/home/amd/project/openvla_projs/models/openvla-7b-oft-finetuned-libero-spatial}"
 UNNORM_KEY="${UNNORM_KEY:-bridge_orig}"
 INSTRUCTION="${INSTRUCTION:-}"
-RESOLUTION="${RESOLUTION:-224}"
+TASK_IDX="${TASK_IDX:-0}"
+INIT_IDX="${INIT_IDX:-0}"
+RESOLUTION="${RESOLUTION:-256}"
 MAX_STEPS="${MAX_STEPS:-100}"
 WARMUP_STEPS="${WARMUP_STEPS:-5}"
 CHUNK_K="${CHUNK_K:-8}"
-EXEC_N="${EXEC_N:-2}"
+EXEC_N="${EXEC_N:-8}"
 USE_PROPRIO="${USE_PROPRIO:-1}"
 WAIT_KEY_MS="${WAIT_KEY_MS:-1}"
 HUD_DISPLAY="${HUD_DISPLAY:-:2}"
 QUIET_QT="${QUIET_QT:-1}"
 # 动作后处理与映射（与标准 VLA 对齐）
-POS_SCALE="${POS_SCALE:-1.5}"
-ROT_SCALE="${ROT_SCALE:-1.25}"
+POS_SCALE="${POS_SCALE:-1.0}"
+ROT_SCALE="${ROT_SCALE:-1.0}"
 FREEZE_GRIPPER="${FREEZE_GRIPPER:-0}"
 SMOOTH_ALPHA="${SMOOTH_ALPHA:-0.2}"
 SMOOTH_GRIPPER="${SMOOTH_GRIPPER:-1}"
@@ -107,6 +109,8 @@ CMD=(
   --force_bins "$FORCE_BINS"
   --show_hud
   --wait_key_ms "$WAIT_KEY_MS"
+  --task_idx "$TASK_IDX"
+  --init_idx "$INIT_IDX"
   --pos_scale "$POS_SCALE"
   --rot_scale "$ROT_SCALE"
   --smooth_alpha "$SMOOTH_ALPHA"

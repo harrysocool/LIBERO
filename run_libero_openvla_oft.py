@@ -561,6 +561,7 @@ class OFTAgent:
         post_ms = (time.perf_counter() - t_g0) * 1000.0 - generate_ms
         info = {
             "prompt": prompt,
+            "prompt_token_ids": inputs["input_ids"].detach().cpu().numpy().astype(np.int64).tolist() if isinstance(inputs.get("input_ids"), torch.Tensor) else None,
             "action_dim": action_dim,
             "max_new_tokens": max_tokens,
             "generated_actions": int(len(actions_unnorm)),
@@ -583,8 +584,10 @@ def parse_args():
     ap.add_argument("--model", required=True)
     ap.add_argument("--unnorm_key", default="bridge_orig")
     ap.add_argument("--instruction", default=None)
+    ap.add_argument("--task_idx", type=int, default=0, help="Index of task in LIBERO suite (default 0)")
+    ap.add_argument("--init_idx", type=int, default=0, help="Index of initial state for the task (default 0)")
     ap.add_argument("--camera_key", default="agentview_image")
-    ap.add_argument("--resolution", type=int, default=224)
+    ap.add_argument("--resolution", type=int, default=256)
     ap.add_argument("--rotate_180", action="store_true")
     ap.add_argument("--center_crop", action="store_true")
     ap.add_argument("--crop_scale", type=float, default=0.9)
@@ -658,14 +661,20 @@ def main():
 
     benchmark_dict = get_benchmark_dict()
     task_suite = benchmark_dict["libero_spatial"](0)
-    task = task_suite.get_task(0)
+    task = task_suite.get_task(args.task_idx)
     instruction = args.instruction or task.language
 
     bddl_file = os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
     env = OffScreenRenderEnv(bddl_file_name=bddl_file, camera_heights=args.resolution, camera_widths=args.resolution)
     env.seed(0)
     env.reset()
-    obs = env.set_init_state(task_suite.get_task_init_states(0)[0])
+    # Select the requested initial state for the chosen task
+    try:
+        init_states = task_suite.get_task_init_states(args.task_idx)
+        init_state = init_states[args.init_idx]
+    except Exception:
+        init_state = task_suite.get_task_init_states(0)[0]
+    obs = env.set_init_state(init_state)
     for _ in range(args.warmup_steps):
         obs, _, _, _ = env.step(np.zeros(7, dtype=np.float32))
 

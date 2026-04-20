@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Prefer therock-rocm72 env python if available, fallback to system python
-if [[ -x "/home/amd/miniforge3/envs/therock-rocm72/bin/python" ]]; then
-  PYTHON_BIN="/home/amd/miniforge3/envs/therock-rocm72/bin/python"
+if [[ -x "/home/amd/miniforge3/envs/therock-rocm7p13/bin/python" ]]; then
+  PYTHON_BIN="/home/amd/miniforge3/envs/therock-rocm7p13/bin/python"
 else
   PYTHON_BIN="python"
 fi
