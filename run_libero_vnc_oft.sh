@@ -34,14 +34,18 @@ QUIET_QT="${QUIET_QT:-1}"
 POS_SCALE="${POS_SCALE:-1.0}"
 ROT_SCALE="${ROT_SCALE:-1.0}"
 FREEZE_GRIPPER="${FREEZE_GRIPPER:-0}"
-SMOOTH_ALPHA="${SMOOTH_ALPHA:-0.2}"
-SMOOTH_GRIPPER="${SMOOTH_GRIPPER:-1}"
+SMOOTH_ALPHA="${SMOOTH_ALPHA:-0.0}"
+SMOOTH_GRIPPER="${SMOOTH_GRIPPER:-0}"
 NORMALIZE_GRIPPER_TO_ENV="${NORMALIZE_GRIPPER_TO_ENV:-1}"
 BINARIZE_GRIPPER="${BINARIZE_GRIPPER:-1}"
 INVERT_GRIPPER="${INVERT_GRIPPER:-1}"
 USE_WRIST="${USE_WRIST:-1}"
 FORCE_BINS="${FORCE_BINS:-0}"
 NO_CHUNK="${NO_CHUNK:-0}"
+
+# Benchmark-aligned image/proprio defaults
+ROTATE_180="${ROTATE_180:-1}"
+CENTER_CROP="${CENTER_CROP:-1}"
 
 # ROCm 性能相关环境变量
 export HIPBLASLT_TUNING_OVERRIDE_FILE="${HIPBLASLT_TUNING_OVERRIDE_FILE:-/home/amd/project/openvla_projs/profile/tuning_override/tuning.txt}"
@@ -115,6 +119,18 @@ CMD=(
   --rot_scale "$ROT_SCALE"
   --smooth_alpha "$SMOOTH_ALPHA"
 )
+if [[ "${FREEZE_GRIPPER}" == "1" ]]; then
+  CMD+=(--freeze_gripper)
+fi
+if [[ "${SMOOTH_GRIPPER}" == "1" ]]; then
+  CMD+=(--smooth_gripper)
+fi
+if [[ "${ROTATE_180}" == "1" ]]; then
+  CMD+=(--rotate_180)
+fi
+if [[ "${CENTER_CROP}" == "1" ]]; then
+  CMD+=(--center_crop)
+fi
 if [[ "${NO_CHUNK}" == "1" ]]; then
   CMD+=(--no_chunk)
 fi

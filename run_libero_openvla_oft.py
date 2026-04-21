@@ -13,6 +13,11 @@ import cv2
 import torch
 from transformers import AutoModelForVision2Seq, AutoProcessor
 try:
+    # Use eval pipeline image prep to match benchmark distribution
+    from openvla_oft.experiments.robot.openvla_utils import prepare_images_for_vla as oft_prepare_images_for_vla  # type: ignore
+except Exception:
+    oft_prepare_images_for_vla = None  # type: ignore
+try:
     from prismatic.vla.constants import NUM_ACTIONS_CHUNK as PRISM_NUM_ACTIONS_CHUNK  # type: ignore
 except Exception:
     PRISM_NUM_ACTIONS_CHUNK = None
@@ -80,6 +85,25 @@ except Exception:
 def rgb_to_bgr_for_cv(image: np.ndarray) -> np.ndarray:
     # Only convert RGB->BGR for OpenCV display; do not flip vertically
     return image[:, :, ::-1].copy()
+
+
+def rotate_180_np(image: np.ndarray) -> np.ndarray:
+    return image[::-1, ::-1].copy()
+
+
+def quat2axisangle(quat: np.ndarray) -> np.ndarray:
+    """Convert quaternion (x,y,z,w) to axis-angle, matching benchmark preprocessing."""
+    q = np.asarray(quat, dtype=np.float32).reshape(-1).copy()
+    if q.shape[0] < 4:
+        return np.zeros(3, dtype=np.float32)
+    if q[3] > 1.0:
+        q[3] = 1.0
+    elif q[3] < -1.0:
+        q[3] = -1.0
+    den = float(np.sqrt(max(0.0, 1.0 - q[3] * q[3])))
+    if abs(den) < 1e-8:
+        return np.zeros(3, dtype=np.float32)
+    return (q[:3] * (2.0 * np.arccos(q[3])) / den).astype(np.float32)
 
 
 def draw_text_block(image: np.ndarray, lines: list[str], *, origin=(16, 28), line_height=24):
@@ -237,30 +261,28 @@ class OFTAgent:
                 pass
 
     def _prepare_inputs(self, image: Image.Image, instruction: str, image2: Image.Image | None = None):
-        # Build single-sample prompt and process primary image
-        # Align prompt template with non-OFT default (no space after 'In:')
-        prompt = f"In:What action should the robot take to {instruction}?\nOut:"
+        # Align prompt with eval path: include a space after 'In:' and lower-case instruction
+        prompt = f"In: What action should the robot take to {instruction.lower()}?\nOut:"
+
+        # Process primary image together with text to get consistent tokenization
         primary = self.processor(text=prompt, images=image, return_tensors="pt")
-        # Move to device / dtype
         for k, v in primary.items():
             if isinstance(v, torch.Tensor):
                 primary[k] = v.to(self.model.device)
 
-        # If a second image is provided (wrist), process it separately and concatenate on channel dim
+        # If wrist image is provided, process separately and concatenate along channel dim
         if image2 is not None:
             wrist = self.processor(text=prompt, images=image2, return_tensors="pt")
             for k, v in wrist.items():
                 if isinstance(v, torch.Tensor):
                     wrist[k] = v.to(self.model.device)
-            # Concatenate pixel values along channels: [B, 6, H, W] + [B, 6, H, W] -> [B, 12, H, W]
+            # Concatenate pixel values along channels: [B, C, H, W] cat [B, C, H, W] -> [B, 2C, H, W]
             primary["pixel_values"] = torch.cat([primary["pixel_values"], wrist["pixel_values"]], dim=1)
-            # Inform vision backbone that we're passing 2 images worth of channels
             try:
                 self.model.vision_backbone.set_num_images_in_input(2)
             except Exception:
                 pass
         else:
-            # Single image path
             try:
                 self.model.vision_backbone.set_num_images_in_input(1)
             except Exception:
@@ -359,6 +381,25 @@ class OFTAgent:
         except Exception:
             return proprio
 
+    def _normalize_proprio_eval(self, proprio: np.ndarray) -> np.ndarray:
+        """Normalize proprio exactly like the eval path (q01/q99 with mask)."""
+        try:
+            stats = getattr(self.model, "norm_stats", None)
+            if not isinstance(stats, dict):
+                return proprio.astype(np.float32)
+            pstats = stats[self.unnorm_key].get("proprio")
+            if pstats is None:
+                return proprio.astype(np.float32)
+            lo = np.asarray(pstats.get("q01"), dtype=np.float32)
+            hi = np.asarray(pstats.get("q99"), dtype=np.float32)
+            mask = np.asarray(pstats.get("mask", np.ones_like(lo, dtype=bool)))
+            if proprio.shape[-1] != lo.shape[-1]:
+                return proprio.astype(np.float32)
+            norm = np.where(mask, 2.0 * (proprio - lo) / (hi - lo + 1e-8) - 1.0, proprio)
+            return np.clip(norm, -1.0, 1.0).astype(np.float32)
+        except Exception:
+            return proprio.astype(np.float32)
+
     def _get_proprio_dim_from_stats(self) -> int | None:
         try:
             stats = getattr(self.model, "norm_stats", None)
@@ -374,10 +415,9 @@ class OFTAgent:
     def _extract_proprio8_from_obs(self, obs: dict) -> np.ndarray:
         """Extract an 8-D proprio vector matching projector trained shape.
         Preference:
-          1) robot0_eef_pos(3)+robot0_eef_quat(4)+robot0_gripper_qpos(1)
+          1) robot0_eef_pos(3)+quat2axisangle(robot0_eef_quat)(3)+robot0_gripper_qpos(1)
           2) robot0_joint_pos(7)+robot0_gripper_qpos(1)
-          3) state if len==8
-          4) zeros(8)
+          3) zeros(8)
         """
         try:
             if "robot0_eef_pos" in obs and "robot0_eef_quat" in obs and "robot0_gripper_qpos" in obs:
@@ -385,7 +425,8 @@ class OFTAgent:
                 quat = np.asarray(obs["robot0_eef_quat"], dtype=np.float32).reshape(-1)
                 grip = np.asarray(obs["robot0_gripper_qpos"], dtype=np.float32).reshape(-1)
                 if eef.size >= 3 and quat.size >= 4 and grip.size >= 1:
-                    vec = np.concatenate([eef[:3], quat[:4], grip[:1]], axis=0)
+                    aa = quat2axisangle(quat[:4])
+                    vec = np.concatenate([eef[:3], aa[:3], grip], axis=0)
                     if vec.shape[0] == 8:
                         return vec
         except Exception:
@@ -395,16 +436,9 @@ class OFTAgent:
                 j = np.asarray(obs["robot0_joint_pos"], dtype=np.float32).reshape(-1)
                 grip = np.asarray(obs["robot0_gripper_qpos"], dtype=np.float32).reshape(-1)
                 if j.size >= 7 and grip.size >= 1:
-                    vec = np.concatenate([j[:7], grip[:1]], axis=0)
+                    vec = np.concatenate([j[:7], grip], axis=0)
                     if vec.shape[0] == 8:
                         return vec
-        except Exception:
-            pass
-        try:
-            if "state" in obs:
-                s = np.asarray(obs["state"], dtype=np.float32).reshape(-1)
-                if s.shape[0] == 8:
-                    return s
         except Exception:
             pass
         return np.zeros((8,), dtype=np.float32)
@@ -586,15 +620,19 @@ def parse_args():
     ap.add_argument("--instruction", default=None)
     ap.add_argument("--task_idx", type=int, default=0, help="Index of task in LIBERO suite (default 0)")
     ap.add_argument("--init_idx", type=int, default=0, help="Index of initial state for the task (default 0)")
+    ap.add_argument("--dump_proprio", action="store_true", help="Dump raw proprio components for parity debugging")
     ap.add_argument("--camera_key", default="agentview_image")
     ap.add_argument("--resolution", type=int, default=256)
     ap.add_argument("--rotate_180", action="store_true")
     ap.add_argument("--center_crop", action="store_true")
-    ap.add_argument("--crop_scale", type=float, default=0.9)
+    # Kept for compatibility, but benchmark-style preprocessing uses a fixed resize + center crop path.
+    ap.add_argument("--crop_scale", type=float, default=1.0)
     ap.add_argument("--max_steps", type=int, default=60)
-    ap.add_argument("--warmup_steps", type=int, default=5)
+    # Benchmark-style wait/stabilization and open-loop execution defaults
+    ap.add_argument("--warmup_steps", type=int, default=10)
     ap.add_argument("--chunk_k", type=int, default=8)
-    ap.add_argument("--exec_n", type=int, default=2)
+    # Execute all generated actions per re-query by default to match benchmark open-loop behavior
+    ap.add_argument("--exec_n", type=int, default=8)
     ap.add_argument("--use_proprio", type=int, default=1, help="Use 8-D proprio in regression path (1=yes, 0=no)")
     ap.add_argument("--use_wrist", type=int, default=1, help="Use wrist/eye-in-hand image if available (1=yes, 0=no)")
     ap.add_argument("--no_chunk", action="store_true", help="Single-step mode: use K=1 and execute 1 action per loop")
@@ -613,23 +651,39 @@ def parse_args():
     # Force discrete token decoding (disable regression head)
     ap.add_argument("--force_bins", type=int, default=0)
     # Removed auto place-phase logic (revert)
+    ap.set_defaults(
+        normalize_gripper_to_env=True,
+        binarize_gripper=True,
+        invert_gripper=True,
+        smooth_gripper=False,
+    )
     args = ap.parse_args()
     # Apply historical stable preset defaults when flags are omitted (match non-OFT)
-    if not args.rotate_180:
-        args.rotate_180 = True
     if not args.center_crop:
         args.center_crop = True
-    if not args.normalize_gripper_to_env:
-        args.normalize_gripper_to_env = True
-    if not args.binarize_gripper:
-        args.binarize_gripper = True
-    if not args.invert_gripper:
-        args.invert_gripper = True
+    # Allow environment to override rotation explicitly to match eval
+    env_rot = os.environ.get("ROTATE_180")
+    if env_rot is not None:
+        args.rotate_180 = env_rot.strip() in {"1", "true", "True"}
+
+    # Keep a concise startup summary for easier config diffing.
+    print("[oft] gripper config:")
+    print(f"[oft]   normalize_gripper_to_env={args.normalize_gripper_to_env}")
+    print(f"[oft]   binarize_gripper={args.binarize_gripper}")
+    print(f"[oft]   invert_gripper={args.invert_gripper}")
+    print(f"[oft]   smooth_gripper={args.smooth_gripper}")
+    print(f"[oft]   smooth_alpha={args.smooth_alpha}")
+    print(f"[oft] image config: rotate_180={args.rotate_180} center_crop={args.center_crop} crop_scale={args.crop_scale} resolution={args.resolution}")
     return args
 
 
 def main():
     args = parse_args()
+
+    # Print resolved runtime configuration for easy inspection.
+    print("[oft] runtime configuration:")
+    for key in sorted(vars(args).keys()):
+        print(f"[oft]   {key}={getattr(args, key)!r}")
 
     # Load dummy LIBERO frame generator to mimic env; here we only demo inference path on the observation
     # Robust import for local LIBERO layouts
@@ -675,49 +729,121 @@ def main():
     except Exception:
         init_state = task_suite.get_task_init_states(0)[0]
     obs = env.set_init_state(init_state)
+
+    dump_once = os.environ.get("DUMP_FIRST_STEP", "0") in {"1", "true", "True"}
+    dump_dir = os.environ.get("DUMP_DIR", "/home/amd/project/openvla_projs/libero/dumps")
+
+    # Dump the exact init-state observation before any warmup steps.
+    if dump_once:
+        try:
+            os.makedirs(dump_dir, exist_ok=True)
+            init_state_like_benchmark = np.concatenate(
+                (
+                    np.asarray(obs.get("robot0_eef_pos", np.zeros((3,), dtype=np.float32)), dtype=np.float32),
+                    quat2axisangle(np.asarray(obs.get("robot0_eef_quat", np.zeros((4,), dtype=np.float32)), dtype=np.float32)),
+                    np.asarray(obs.get("robot0_gripper_qpos", np.zeros((2,), dtype=np.float32)), dtype=np.float32),
+                )
+            )
+            np.save(os.path.join(dump_dir, "hud_init_obs_state.npy"), np.asarray(init_state_like_benchmark, dtype=np.float32))
+            np.save(os.path.join(dump_dir, "hud_init_robot0_eef_pos.npy"), np.asarray(obs.get("robot0_eef_pos", np.zeros((3,), dtype=np.float32)), dtype=np.float32))
+            np.save(os.path.join(dump_dir, "hud_init_robot0_eef_quat.npy"), np.asarray(obs.get("robot0_eef_quat", np.zeros((4,), dtype=np.float32)), dtype=np.float32))
+            np.save(os.path.join(dump_dir, "hud_init_robot0_gripper_qpos.npy"), np.asarray(obs.get("robot0_gripper_qpos", np.zeros((2,), dtype=np.float32)), dtype=np.float32))
+        except Exception as e:
+            print(f"[oft] init-state dump failed: {e}")
+
     for _ in range(args.warmup_steps):
         obs, _, _, _ = env.step(np.zeros(7, dtype=np.float32))
+
+    # Mirror benchmark observation construction so proprio matches exactly.
+    def _prepare_hud_observation(raw_obs: dict):
+        obs_out = {}
+        # Use the same keys and ordering as benchmark prepare_observation().
+        obs_out["full_image"] = preprocess_policy_image(raw_obs[args.camera_key], argparse.Namespace(
+            rotate_180=args.rotate_180, center_crop=args.center_crop, crop_scale=args.crop_scale
+        ))
+        if args.use_wrist:
+            wrist_key = None
+            for k in raw_obs.keys():
+                if "wrist" in k or "eye_in_hand" in k:
+                    wrist_key = k
+                    break
+            if wrist_key is not None:
+                obs_out["wrist_image"] = preprocess_policy_image(raw_obs[wrist_key], argparse.Namespace(
+                    rotate_180=args.rotate_180, center_crop=args.center_crop, crop_scale=args.crop_scale
+                ))
+        obs_out["state"] = np.concatenate(
+            (
+                np.asarray(raw_obs["robot0_eef_pos"], dtype=np.float32),
+                quat2axisangle(np.asarray(raw_obs["robot0_eef_quat"], dtype=np.float32)),
+                np.asarray(raw_obs["robot0_gripper_qpos"], dtype=np.float32),
+            )
+        )
+        return obs_out
 
     agent = OFTAgent(args.model, args.unnorm_key, args.resolution)
 
     frames = []
     prev_action: np.ndarray | None = None
     for step_idx in range(args.max_steps):
-        # Build primary frame
-        frame = preprocess_policy_image(obs[args.camera_key], argparse.Namespace(
-            rotate_180=args.rotate_180, center_crop=args.center_crop, crop_scale=args.crop_scale
-        ))
-        # Try to find a wrist image; fallback to None
+        # Mirror benchmark observation structure exactly.
+        hud_obs = _prepare_hud_observation(obs)
+        frame_raw = obs[args.camera_key]
+        frame_model = hud_obs["full_image"]
         wrist_key = None
-        if args.use_wrist:
-            for k in obs.keys():
-                if "wrist" in k or "eye_in_hand" in k:
-                    wrist_key = k
-                    break
-        frame_wrist = None
-        if wrist_key is not None:
-            try:
-                frame_wrist = preprocess_policy_image(obs[wrist_key], argparse.Namespace(
-                    rotate_180=args.rotate_180, center_crop=args.center_crop, crop_scale=args.crop_scale
-                ))
-                print(f"[oft] using wrist image key: {wrist_key}")
-            except Exception as e:
-                print(f"[oft] wrist image preprocess failed for key {wrist_key}: {e}")
-                frame_wrist = None
-        pil_image = Image.fromarray(frame)
-        pil_image2 = Image.fromarray(frame_wrist) if frame_wrist is not None else None
+        if args.use_wrist and "wrist_image" in hud_obs:
+            frame_wrist_model = hud_obs["wrist_image"]
+            pil_image2 = Image.fromarray(frame_wrist_model)
+            wrist_key = next((k for k in obs.keys() if "wrist" in k or "eye_in_hand" in k), None)
+            print(f"[oft] using wrist image key: {wrist_key}")
+        else:
+            frame_wrist_model = None
+            pil_image2 = None
+        pil_image = Image.fromarray(frame_model)
+        if dump_once and step_idx == 0:
+            print(f"[oft] image parity: primary_model_shape={frame_model.shape} wrist_model_shape={None if frame_wrist_model is None else frame_wrist_model.shape}")
 
         t0 = time.perf_counter()
         proprio = None
         if args.use_proprio:
-            proprio = agent._extract_proprio8_from_obs(obs)
+            proprio = np.asarray(hud_obs["state"], dtype=np.float32)
+            proprio_norm = agent._normalize_proprio_eval(proprio)
         k = 1 if args.no_chunk else args.chunk_k
-        actions_norm, actions_unnorm, info = agent.predict_chunk(pil_image, instruction, k, image2=pil_image2, proprio=proprio, force_bins=bool(args.force_bins))
+        actions_norm, actions_unnorm, info = agent.predict_chunk(pil_image, instruction, k, image2=pil_image2, proprio=proprio_norm if args.use_proprio else None, force_bins=bool(args.force_bins))
         try:
             print(f"[oft] decode_mode={info.get('mode')} actions={len(actions_unnorm)}")
         except Exception:
             pass
         infer_ms = (time.perf_counter() - t0) * 1000.0
+
+        if dump_once:
+            try:
+                os.makedirs(dump_dir, exist_ok=True)
+                Image.fromarray(frame_raw).save(os.path.join(dump_dir, "hud_primary_raw.png"))
+                if wrist_key is not None and "wrist_image" in hud_obs:
+                    Image.fromarray(np.asarray(hud_obs["wrist_image"], dtype=np.uint8)).save(os.path.join(dump_dir, "hud_wrist_raw.png"))
+                Image.fromarray(np.asarray(hud_obs["full_image"], dtype=np.uint8)).save(os.path.join(dump_dir, "hud_primary_processed.png"))
+                if frame_wrist_model is not None:
+                    Image.fromarray(np.asarray(frame_wrist_model, dtype=np.uint8)).save(os.path.join(dump_dir, "hud_wrist_processed.png"))
+                pil_image.save(os.path.join(dump_dir, "model_primary_pil.png"))
+                if pil_image2 is not None:
+                    pil_image2.save(os.path.join(dump_dir, "model_wrist_pil.png"))
+                np.save(os.path.join(dump_dir, "hud_proprio_raw.npy"), np.asarray(proprio_norm, dtype=np.float32) if args.use_proprio else np.zeros((8,), dtype=np.float32))
+                np.save(os.path.join(dump_dir, "hud_proprio_raw_unscaled.npy"), np.asarray(proprio, dtype=np.float32) if proprio is not None else np.zeros((8,), dtype=np.float32))
+                if args.dump_proprio:
+                    try:
+                        raw_state = np.asarray(hud_obs.get("state", np.zeros((8,), dtype=np.float32)), dtype=np.float32)
+                        np.save(os.path.join(dump_dir, "hud_obs_state.npy"), raw_state)
+                        np.save(os.path.join(dump_dir, "hud_robot0_eef_pos.npy"), np.asarray(obs.get("robot0_eef_pos", np.zeros((3,), dtype=np.float32)), dtype=np.float32))
+                        np.save(os.path.join(dump_dir, "hud_robot0_eef_quat.npy"), np.asarray(obs.get("robot0_eef_quat", np.zeros((4,), dtype=np.float32)), dtype=np.float32))
+                        np.save(os.path.join(dump_dir, "hud_robot0_gripper_qpos.npy"), np.asarray(obs.get("robot0_gripper_qpos", np.zeros((2,), dtype=np.float32)), dtype=np.float32))
+                    except Exception as e:
+                        print(f"[oft] raw proprio dump failed: {e}")
+                np.save(os.path.join(dump_dir, "hud_action0_unnorm.npy"), np.asarray(actions_unnorm[0], dtype=np.float32) if actions_unnorm else np.zeros((7,), dtype=np.float32))
+                with open(os.path.join(dump_dir, "hud_info.json"), "w", encoding="utf-8") as f:
+                    json.dump(info, f, indent=2)
+                dump_once = False
+            except Exception as e:
+                print(f"[oft] first-step dump failed: {e}")
 
         # Execute actions (open-loop)
         # Decide how many actions to execute this loop
@@ -788,14 +914,15 @@ def main():
                         ))
                 except Exception:
                     wrist_frame = None
-            hud = build_hud_frame(frame, lines, wrist_frame)
+            # Show the same orientation that the model consumes so the HUD matches the benchmark view.
+            hud = build_hud_frame(frame_model, lines, wrist_frame)
             cv2.imshow("OpenVLA-OFT HUD", hud)
             key = cv2.waitKey(args.wait_key_ms) & 0xFF
             if key in (27, ord("q")):
                 break
 
         if args.save_dir:
-            frames.append(frame.copy())
+            frames.append(frame_model.copy())
 
         if done or bool(env.check_success()):
             break
