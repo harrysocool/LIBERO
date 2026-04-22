@@ -20,3 +20,4 @@ libero.egg-info/
 .vscode/
 
 *.pid
+dumps*/

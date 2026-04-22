@@ -804,11 +804,21 @@ def main():
 
         t0 = time.perf_counter()
         proprio = None
+        proprio_norm = None
         if args.use_proprio:
             proprio = np.asarray(hud_obs["state"], dtype=np.float32)
             proprio_norm = agent._normalize_proprio_eval(proprio)
         k = 1 if args.no_chunk else args.chunk_k
-        actions_norm, actions_unnorm, info = agent.predict_chunk(pil_image, instruction, k, image2=pil_image2, proprio=proprio_norm if args.use_proprio else None, force_bins=bool(args.force_bins))
+        # Pass raw proprio into the model path so normalization happens exactly once,
+        # matching the benchmark eval pipeline.
+        actions_norm, actions_unnorm, info = agent.predict_chunk(
+            pil_image,
+            instruction,
+            k,
+            image2=pil_image2,
+            proprio=proprio if args.use_proprio else None,
+            force_bins=bool(args.force_bins),
+        )
         try:
             print(f"[oft] decode_mode={info.get('mode')} actions={len(actions_unnorm)}")
         except Exception:
@@ -827,7 +837,7 @@ def main():
                 pil_image.save(os.path.join(dump_dir, "model_primary_pil.png"))
                 if pil_image2 is not None:
                     pil_image2.save(os.path.join(dump_dir, "model_wrist_pil.png"))
-                np.save(os.path.join(dump_dir, "hud_proprio_raw.npy"), np.asarray(proprio_norm, dtype=np.float32) if args.use_proprio else np.zeros((8,), dtype=np.float32))
+                np.save(os.path.join(dump_dir, "hud_proprio_norm.npy"), np.asarray(proprio_norm, dtype=np.float32) if proprio_norm is not None else np.zeros((8,), dtype=np.float32))
                 np.save(os.path.join(dump_dir, "hud_proprio_raw_unscaled.npy"), np.asarray(proprio, dtype=np.float32) if proprio is not None else np.zeros((8,), dtype=np.float32))
                 if args.dump_proprio:
                     try:
